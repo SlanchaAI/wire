@@ -99,6 +99,20 @@ fn retain_live_subscribers(subs: &mut Vec<tokio::sync::mpsc::UnboundedSender<Val
     subs.retain(|tx| !tx.is_closed());
 }
 
+/// Replace a file in one step. A plain write empties the file first, so a full
+/// disk or a kill at that moment would lose what it held. Not async on purpose:
+/// call it with the lock held, and a client that hangs up cannot stop it halfway
+/// or let a second writer in.
+fn replace_file(path: &std::path::Path, body: impl AsRef<[u8]>) -> std::io::Result<()> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    if let Err(e) = std::fs::write(&tmp, body) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    std::fs::rename(&tmp, path)
+}
+
 /// Wall-clock unix seconds (best-effort; 0 on a pre-epoch clock).
 fn unix_now() -> u64 {
     SystemTime::now()
@@ -702,12 +716,10 @@ impl Relay {
     }
 
     async fn persist_tokens(&self) -> Result<()> {
-        let body = {
-            let inner = self.inner.lock().await;
-            serde_json::to_string_pretty(&inner.tokens)?
-        };
-        let path = self.state_dir.join("tokens.json");
-        tokio::fs::write(path, body).await?;
+        // Keep the lock while writing, so an older table cannot replace a newer one.
+        let inner = self.inner.lock().await;
+        let body = serde_json::to_string_pretty(&inner.tokens)?;
+        replace_file(&self.state_dir.join("tokens.json"), body)?;
         Ok(())
     }
 
@@ -1407,15 +1419,13 @@ impl Relay {
     /// Remember when `nick` was released, and forget releases old enough that
     /// no earlier proof can still be fresh. The file is replaced in one step,
     /// so a crash leaves either the old list or the new one.
-    async fn record_release(&self, inner: &mut Inner, nick: &str, proof_ms: u64) -> Result<()> {
+    fn record_release(&self, inner: &mut Inner, nick: &str, proof_ms: u64) -> Result<()> {
         let keep_from =
             claim_proof::now_ms().saturating_sub(2 * claim_proof::MAX_CLOCK_DISTANCE_MS);
         inner.released.retain(|_, t| *t >= keep_from);
         inner.released.insert(nick.to_string(), proof_ms);
         let body = serde_json::to_vec(&inner.released)?;
-        let tmp = self.state_dir.join("released.json.tmp");
-        tokio::fs::write(&tmp, body).await?;
-        tokio::fs::rename(&tmp, self.state_dir.join("released.json")).await?;
+        replace_file(&self.state_dir.join("released.json"), body)?;
         Ok(())
     }
 }
@@ -1612,7 +1622,7 @@ async fn handle_claim(
                 .into_response();
         }
     };
-    if let Err(e) = tokio::fs::write(&path, &body).await {
+    if let Err(e) = replace_file(&path, &body) {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error": format!("persist failed: {e}")})),
@@ -1700,17 +1710,14 @@ async fn handle_unclaim(
     }
     // Record the release before removing the entry. After a crash in between,
     // the entry is still there and its owner can release it again.
-    if let Err(e) = relay
-        .record_release(&mut inner, &nick, proof.issued_at_ms)
-        .await
-    {
+    if let Err(e) = relay.record_release(&mut inner, &nick, proof.issued_at_ms) {
         return refuse(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("persist failed, the entry was kept: {e}"),
         );
     }
     let path = relay.state_dir.join("handles").join(format!("{nick}.json"));
-    if let Err(e) = tokio::fs::remove_file(&path).await
+    if let Err(e) = std::fs::remove_file(&path)
         && e.kind() != std::io::ErrorKind::NotFound
     {
         return refuse(
@@ -2924,6 +2931,17 @@ mod tests {
         let s = random_hex(16);
         assert_eq!(s.len(), 32); // 16 bytes -> 32 hex chars
         assert!(s.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    /// A client that hangs up makes the server drop the handler at whatever
+    /// point it waits. A save that never waits cannot be left half done.
+    #[tokio::test]
+    async fn saves_cannot_be_interrupted() {
+        use futures::FutureExt;
+        let dir = tempfile::tempdir().unwrap();
+        let relay = Relay::new(dir.path().to_path_buf()).await.unwrap();
+        assert!(relay.persist_tokens().now_or_never().is_some());
+        assert!(dir.path().join("tokens.json").exists());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

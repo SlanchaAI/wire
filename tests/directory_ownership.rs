@@ -577,6 +577,119 @@ async fn very_large_card_is_refused() {
     assert_eq!(claim(&base, &a, &s).await.0, 413);
 }
 
+/// The real server, unable to write any file past a few KB. A full disk fails
+/// the same way: the file is opened and emptied, then the write is cut short.
+#[cfg(unix)]
+struct Cramped {
+    child: std::process::Child,
+    base: String,
+    state: PathBuf,
+}
+
+#[cfg(unix)]
+impl Cramped {
+    async fn boot(home: &Path) -> Self {
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = free.local_addr().unwrap().to_string();
+        drop(free);
+        let child = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "trap '' XFSZ; ulimit -f 8; exec \"$0\" relay-server --bind \"$1\"",
+            ])
+            .args([env!("CARGO_BIN_EXE_wire"), &addr])
+            .env("WIRE_HOME", home)
+            .env("WIRE_HOME_FORCE", "1")
+            .env_remove("WIRE_RELAY_PUBLIC_URL")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let base = format!("http://{addr}");
+        for _ in 0..200 {
+            if reqwest::get(format!("{base}/healthz")).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let state = home.join("state").join("wire-relay");
+        assert!(state.exists(), "relay did not start in the test folder");
+        Self { child, base, state }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Cramped {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn entry_survives_an_update_that_could_not_be_written() {
+    let (_t, home) = state();
+    let relay = Cramped::boot(&home).await;
+    let (mut a, s) = (id("alice"), slot(&relay.base).await);
+    assert_eq!(claim(&relay.base, &a, &s).await.0, 201);
+    a.card["profile"] = json!({"motto": "x".repeat(20_000)});
+    a.card = wire::agent_card::sign_agent_card(&a.card, &a.seed);
+    assert_eq!(claim(&relay.base, &a, &s).await.0, 500);
+    let dir = relay.state.clone();
+    drop(relay);
+    let base = boot(&dir).await;
+    assert!(entry(&base, "alice").await.is_some(), "entry lost");
+    let (stranger, mine) = (id("alice"), slot(&base).await);
+    assert_eq!(claim(&base, &stranger, &mine).await.0, 409);
+    assert_eq!(claim(&base, &a, &s).await.0, 201);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn token_table_survives_a_write_that_failed() {
+    let (_t, home) = state();
+    // Already larger than the relay can write, so its next write fails.
+    let mut table: serde_json::Map<String, Value> = (0..200)
+        .map(|n| (format!("{n:032x}"), json!("ef".repeat(32))))
+        .collect();
+    let first = made_up_slot();
+    table.insert(first.id.clone(), json!(first.token));
+    let dir = home.join("state").join("wire-relay");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("tokens.json"), Value::Object(table).to_string()).unwrap();
+    let relay = Cramped::boot(&home).await;
+    let r = Client::new()
+        .post(format!("{}/v1/slot/allocate", relay.base))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 500);
+    drop(relay);
+    let base = boot(&dir).await;
+    let r = Client::new()
+        .get(format!("{base}/v1/events/{}", first.id))
+        .bearer_auth(&first.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "token table lost");
+}
+
+/// Mailboxes made at the same moment must all be in the table on disk.
+#[tokio::test]
+async fn simultaneous_new_mailboxes_are_all_kept() {
+    let (_t, dir) = state();
+    let base = boot(&dir).await;
+    let made = futures::future::join_all((0..40).map(|_| slot(&base))).await;
+    let body = std::fs::read_to_string(dir.join("tokens.json")).unwrap();
+    let table: Value = serde_json::from_str(&body).unwrap();
+    for s in made {
+        assert_eq!(table[&s.id], s.token);
+    }
+}
+
 /// Two relays on one machine differ only by port.
 #[tokio::test]
 async fn relay_without_a_public_url_accepts_only_its_own_address() {
