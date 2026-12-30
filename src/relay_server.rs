@@ -2596,7 +2596,7 @@ async fn check_token(
         None => {
             return Err((
                 StatusCode::NOT_FOUND,
-                Json(json!({"error": "unknown slot: this relay has no such mailbox. If it is yours, run `wire rotate-slot`, then `wire up`, then `wire dial` each contact again."})),
+                Json(json!({"error": "unknown slot: this relay has no such mailbox. If it is yours, run `wire bind-relay <this relay's URL> --migrate-pinned`, then `wire up <this relay's URL>`, then `wire dial` each contact again."})),
             )
                 .into_response());
         }
