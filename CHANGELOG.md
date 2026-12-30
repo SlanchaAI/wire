@@ -13,7 +13,7 @@ the PR description linked in each section.
 ### Changed
 
 - **Directory changes are signed by the card's key.** Claiming, moving or releasing a handle, and setting the responder status of a claimed mailbox, now carry a signature that covers the change, the relay and the time. Relays on this version refuse unsigned changes and tell older clients to run `wire upgrade`. Sending and receiving are unaffected. This version still works with older relays.
-- **Self-hosted relays need `WIRE_RELAY_PUBLIC_URL`** when clients reach them by anything other than loopback. See INSTALL.md.
+- **Self-hosted relays need `WIRE_RELAY_PUBLIC_URL`** when clients reach them by anything other than the address they listen on. See INSTALL.md.
 
 ### Added
 

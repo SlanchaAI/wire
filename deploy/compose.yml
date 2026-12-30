@@ -16,7 +16,8 @@ services:
       - relay-state:/data
     environment:
       # Public URL(s) clients use, comma-separated, e.g. https://relay.example.
-      # Empty means directory changes are accepted over loopback only.
+      # Empty means directory changes are accepted only over the address the
+      # relay listens on.
       WIRE_RELAY_PUBLIC_URL: ${WIRE_RELAY_PUBLIC_URL:-}
     restart: unless-stopped
     healthcheck:

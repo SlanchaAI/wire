@@ -104,26 +104,57 @@ pub fn sign(subject: &Subject, relay_url: &str, seed: &[u8; 32]) -> Proof {
 
 /// Which relay names a proof may carry.
 #[derive(Clone, Debug, Default)]
-pub struct RelayNames(Vec<String>);
+pub struct RelayNames {
+    names: Vec<String>,
+    /// The operator listed them, rather than the relay deriving its own address.
+    configured: bool,
+}
 
 impl RelayNames {
-    /// Comma-separated public URLs. An empty list accepts loopback URLs only.
+    /// Comma-separated public URLs. An empty list accepts any loopback URL,
+    /// which only suits a relay embedded in a test. A server that listens on a
+    /// port uses `bound` instead.
     pub fn parse(list: &str) -> Result<Self, String> {
-        list.split(',')
+        let names: Vec<String> = list
+            .split(',')
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| origin(s).ok_or_else(|| format!("{s:?} is not an http(s) URL")))
-            .collect::<Result<_, _>>()
-            .map(Self)
+            .collect::<Result<_, _>>()?;
+        Ok(Self {
+            configured: !names.is_empty(),
+            names,
+        })
     }
 
+    /// The address a relay listens on, for one with no public URL. Two relays
+    /// on one machine differ by port, so the port is part of the name.
+    pub fn bound(addr: std::net::SocketAddr) -> Self {
+        let port = addr.port();
+        let ip = addr.ip();
+        let urls = if ip.is_loopback() || ip.is_unspecified() {
+            vec![
+                format!("http://127.0.0.1:{port}"),
+                format!("http://localhost:{port}"),
+                format!("http://[::1]:{port}"),
+            ]
+        } else {
+            vec![format!("http://{addr}")]
+        };
+        Self {
+            names: urls.iter().filter_map(|u| origin(u)).collect(),
+            configured: false,
+        }
+    }
+
+    /// No public URL was given.
     pub fn is_unset(&self) -> bool {
-        self.0.is_empty()
+        !self.configured
     }
 
     fn accepts(&self, relay: &str) -> bool {
-        if !self.is_unset() {
-            return self.0.iter().any(|n| n == relay);
+        if !self.names.is_empty() {
+            return self.names.iter().any(|n| n == relay);
         }
         origin(relay).as_deref() == Some(relay)
             && reqwest::Url::parse(relay)
@@ -140,6 +171,17 @@ pub enum Refusal {
     BadSignature,
 }
 
+/// The cheap checks, which need neither a key nor stored state.
+pub fn check_relay_and_time(proof: &Proof, names: &RelayNames, now_ms: u64) -> Result<(), Refusal> {
+    if !names.accepts(&proof.relay) {
+        return Err(Refusal::WrongRelay);
+    }
+    if proof.issued_at_ms.abs_diff(now_ms) > MAX_CLOCK_DISTANCE_MS {
+        return Err(Refusal::OutsideTimeWindow);
+    }
+    Ok(())
+}
+
 /// Check everything except reuse, which needs the relay's stored state.
 pub fn verify(
     proof: &Proof,
@@ -148,12 +190,7 @@ pub fn verify(
     names: &RelayNames,
     now_ms: u64,
 ) -> Result<(), Refusal> {
-    if !names.accepts(&proof.relay) {
-        return Err(Refusal::WrongRelay);
-    }
-    if proof.issued_at_ms.abs_diff(now_ms) > MAX_CLOCK_DISTANCE_MS {
-        return Err(Refusal::OutsideTimeWindow);
-    }
+    check_relay_and_time(proof, names, now_ms)?;
     let sig: [u8; 64] = crate::signing::b64decode(&proof.signature)
         .ok()
         .and_then(|b| b.try_into().ok())
@@ -193,6 +230,21 @@ mod tests {
         assert!(!n.accepts("https://wireup.net"));
         assert!(!n.accepts("http://127.0.0.1.example.com"));
         assert!(!n.accepts("http://127.0.0.1@example.com"));
+    }
+
+    #[test]
+    fn bound_address_accepts_its_own_port_only() {
+        for bind in ["127.0.0.1:8771", "0.0.0.0:8771", "[::1]:8771"] {
+            let n = RelayNames::bound(bind.parse().unwrap());
+            assert!(n.is_unset());
+            for own in ["127.0.0.1", "localhost", "[::1]"] {
+                assert!(n.accepts(&format!("http://{own}:8771")), "{bind} {own}");
+            }
+            assert!(!n.accepts("http://127.0.0.1:8772"));
+        }
+        let n = RelayNames::bound("10.0.0.5:8771".parse().unwrap());
+        assert!(n.accepts("http://10.0.0.5:8771"));
+        assert!(!n.accepts("http://127.0.0.1:8771"));
     }
 
     #[test]

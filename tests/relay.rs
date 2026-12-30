@@ -669,7 +669,7 @@ async fn a2a_agent_card_uses_slancha_extension_uri() {
             &base,
             &private_key,
             "alice",
-            &slot_id,
+            slot_id,
             &card,
             None,
         ))
@@ -721,7 +721,7 @@ async fn stats_split_first_claims_from_reclaims() {
             &base,
             &private_key,
             "alice",
-            &slot_id,
+            slot_id,
             &card,
             None,
         ))
@@ -750,7 +750,7 @@ async fn stats_split_first_claims_from_reclaims() {
             &base,
             &private_key,
             "alice",
-            &slot_id,
+            slot_id,
             &card,
             None,
         ))
@@ -808,14 +808,7 @@ async fn handles_directory_paginates_filters_vibe_and_respects_listed_false() {
         let resp = client
             .post(format!("{base}/v1/handle/claim"))
             .bearer_auth(slot_token)
-            .json(&claim_body(
-                &base,
-                &private_key,
-                nick,
-                &slot_id,
-                &card,
-                None,
-            ))
+            .json(&claim_body(&base, &private_key, nick, slot_id, &card, None))
             .send()
             .await
             .unwrap();
@@ -1085,7 +1078,7 @@ async fn claim_rejects_nick_not_matching_did_persona() {
     let resp = client
         .post(format!("{base}/v1/handle/claim"))
         .bearer_auth(slot_token)
-        .json(&claim_body(&base, &sk, "paul", &slot_id, &card, None))
+        .json(&claim_body(&base, &sk, "paul", slot_id, &card, None))
         .send()
         .await
         .unwrap();

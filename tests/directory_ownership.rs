@@ -418,16 +418,86 @@ async fn unsigned_request_from_an_older_client_says_what_to_do() {
     assert!(r.1.contains("wire upgrade"), "{}", r.1);
 }
 
+// ---------- several entries on one mailbox ----------
+
+/// A signed status record for `slot_id`.
+fn status(base: &str, who: &Id, slot_id: &str, label: &str) -> Value {
+    let mut record = json!({"status": label, "set_at": "2026-01-01T00:00:00Z"});
+    record["proof"] = signed_action(base, who, Action::ResponderHealth, slot_id, &record);
+    record
+}
+
+async fn put_status(base: &str, s: &Slot, body: &Value) -> u16 {
+    Client::new()
+        .post(format!("{base}/v1/slot/{}/responder-health", s.id))
+        .bearer_auth(&s.token)
+        .json(body)
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16()
+}
+
+async fn pause() {
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+}
+
+/// An invite carries the mailbox token, so a contact can name the mailbox in
+/// their own entry before its owner has one.
 #[tokio::test]
-async fn one_mailbox_cannot_serve_two_entries() {
+async fn contact_listing_a_mailbox_first_does_not_lock_its_owner_out() {
+    let (_t, dir) = state();
+    let base = boot(&dir).await;
+    let (a, b) = (id("alice"), id("bob"));
+    let s = slot(&base).await;
+    assert_eq!(claim(&base, &b, &s).await.0, 201);
+    let r = claim(&base, &a, &s).await;
+    assert_eq!(r.0, 201, "{}", r.1);
+}
+
+#[tokio::test]
+async fn only_the_first_entry_on_a_mailbox_sets_its_status() {
     let (_t, dir) = state();
     let base = boot(&dir).await;
     let (a, b) = (id("alice"), id("bob"));
     let s = slot(&base).await;
     assert_eq!(claim(&base, &a, &s).await.0, 201);
-    // Bob is a contact, so he holds the token of Alice's mailbox.
-    assert_eq!(claim(&base, &b, &s).await.0, 409);
+    assert_eq!(claim(&base, &b, &s).await.0, 201);
+    // A later update by the owner does not give the place away.
+    assert_eq!(claim(&base, &a, &s).await.0, 201);
+    for base in [base, boot(&dir).await] {
+        let r = put_status(&base, &s, &status(&base, &b, &s.id, "offline")).await;
+        assert_eq!(r, 403);
+        pause().await;
+        let r = put_status(&base, &s, &status(&base, &a, &s.id, "online")).await;
+        assert_eq!(r, 200);
+    }
 }
+
+/// Before names were tied to keys, one key could hold several names.
+#[tokio::test]
+async fn owner_with_two_old_entries_on_one_mailbox_can_still_change_both() {
+    let (_t, dir) = state();
+    let (a, home) = (id("alice"), made_up_slot());
+    let old_name = Id {
+        nick: "old-name".into(),
+        seed: a.seed.clone(),
+        card: a.card.clone(),
+    };
+    seed_entry(&dir, &a, &home.id);
+    seed_entry(&dir, &old_name, &home.id);
+    seed_slot(&dir, &home);
+    let base = boot(&dir).await;
+    let r = claim(&base, &a, &home).await;
+    assert_eq!(r.0, 201, "{}", r.1);
+    let r = put_status(&base, &home, &status(&base, &a, &home.id, "online")).await;
+    assert_eq!(r, 200);
+    let p = signed_action(&base, &old_name, Action::Unclaim, "", &Value::Null);
+    assert_eq!(unclaim(&base, "old-name", &p).await.0, 200);
+}
+
+// ---------- status ----------
 
 #[tokio::test]
 async fn owner_can_set_the_status_and_it_cannot_be_replayed() {
@@ -435,27 +505,100 @@ async fn owner_can_set_the_status_and_it_cannot_be_replayed() {
     let base = boot(&dir).await;
     let (a, s) = (id("alice"), slot(&base).await);
     assert_eq!(claim(&base, &a, &s).await.0, 201);
-    let post = |mut record: Value| {
-        let proof = signed_action(&base, &a, Action::ResponderHealth, &s.id, &record);
-        record["proof"] = proof;
-        record
-    };
-    let put = |body: Value| {
-        let (url, token) = (
-            format!("{base}/v1/slot/{}/responder-health", s.id),
-            s.token.clone(),
-        );
-        async move {
-            let r = Client::new().post(url).bearer_auth(token).json(&body);
-            r.send().await.unwrap().status().as_u16()
-        }
-    };
-    let offline = post(json!({"status": "offline", "set_at": "2026-01-01T00:00:00Z"}));
-    assert_eq!(put(offline.clone()).await, 200);
-    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-    let online = post(json!({"status": "online", "set_at": "2026-01-01T00:00:01Z"}));
-    assert_eq!(put(online).await, 200);
-    assert_eq!(put(offline).await, 409);
+    let offline = status(&base, &a, &s.id, "offline");
+    assert_eq!(put_status(&base, &s, &offline).await, 200);
+    pause().await;
+    let online = status(&base, &a, &s.id, "online");
+    assert_eq!(put_status(&base, &s, &online).await, 200);
+    assert_eq!(put_status(&base, &s, &offline).await, 409);
+    let again = boot(&dir).await;
+    assert_eq!(put_status(&again, &s, &offline).await, 409, "restarted");
+}
+
+#[tokio::test]
+async fn status_signed_by_another_key_or_for_another_mailbox_is_refused() {
+    let (_t, dir) = state();
+    let base = boot(&dir).await;
+    let (a, b) = (id("alice"), id("bob"));
+    let (s, other) = (slot(&base).await, slot(&base).await);
+    assert_eq!(claim(&base, &a, &s).await.0, 201);
+    let by_contact = status(&base, &b, &s.id, "offline");
+    assert_eq!(put_status(&base, &s, &by_contact).await, 403);
+    let elsewhere = status(&base, &a, &other.id, "offline");
+    assert_eq!(put_status(&base, &s, &elsewhere).await, 403);
+    let mut altered = status(&base, &a, &s.id, "online");
+    altered["status"] = json!("offline");
+    assert_eq!(put_status(&base, &s, &altered).await, 403);
+}
+
+/// An unsigned status is allowed while the mailbox has no entry. It must not
+/// make the relay forget which signed ones it has seen.
+#[tokio::test]
+async fn unsigned_status_does_not_reopen_a_used_one() {
+    let (_t, dir) = state();
+    let base = boot(&dir).await;
+    let (a, s) = (id("alice"), slot(&base).await);
+    assert_eq!(claim(&base, &a, &s).await.0, 201);
+    let used = status(&base, &a, &s.id, "offline");
+    assert_eq!(put_status(&base, &s, &used).await, 200);
+    pause().await;
+    let p = signed_action(&base, &a, Action::Unclaim, "", &Value::Null);
+    assert_eq!(unclaim(&base, "alice", &p).await.0, 200);
+    let plain = json!({"status": "online", "set_at": "2026-01-01T00:00:00Z"});
+    assert_eq!(put_status(&base, &s, &plain).await, 200);
+    assert_eq!(claim(&base, &a, &s).await.0, 201);
+    assert_eq!(put_status(&base, &s, &used).await, 409);
+}
+
+// ---------- limits and failures ----------
+
+#[tokio::test]
+async fn release_that_cannot_be_recorded_changes_nothing() {
+    let (_t, dir) = state();
+    let base = boot(&dir).await;
+    let (a, s) = (id("alice"), slot(&base).await);
+    assert_eq!(claim(&base, &a, &s).await.0, 201);
+    // A folder in the way makes the write fail.
+    std::fs::create_dir(dir.join("released.json")).unwrap();
+    pause().await;
+    let p = signed_action(&base, &a, Action::Unclaim, "", &Value::Null);
+    assert_eq!(unclaim(&base, "alice", &p).await.0, 500);
+    assert!(entry(&base, "alice").await.is_some());
+    assert!(entry(&boot(&dir).await, "alice").await.is_some());
+}
+
+#[tokio::test]
+async fn very_large_card_is_refused() {
+    let (_t, dir) = state();
+    let base = boot(&dir).await;
+    let (mut a, s) = (id("alice"), slot(&base).await);
+    a.card["profile"] = json!({"motto": "x".repeat(100_000)});
+    a.card = wire::agent_card::sign_agent_card(&a.card, &a.seed);
+    assert_eq!(claim(&base, &a, &s).await.0, 413);
+}
+
+/// Two relays on one machine differ only by port.
+#[tokio::test]
+async fn relay_without_a_public_url_accepts_only_its_own_address() {
+    let (_t, dir) = state();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let relay = wire::relay_server::Relay::new(dir)
+        .await
+        .unwrap()
+        .with_bound_address(addr);
+    tokio::spawn(async move { axum::serve(listener, relay.router()).await.ok() });
+    let base = format!("http://{addr}");
+    let (a, s) = (id("alice"), slot(&base).await);
+    let other = format!("http://127.0.0.1:{}", addr.port() ^ 1);
+    let r = send(&base, &s, &signed(&other, &a, &s, now_ms())).await;
+    assert_eq!(r.0, 403, "{}", r.1);
+    for own in ["127.0.0.1", "localhost", "[::1]"] {
+        pause().await;
+        let own = format!("http://{own}:{}", addr.port());
+        let r = send(&base, &s, &signed(&own, &a, &s, now_ms())).await;
+        assert_eq!(r.0, 201, "{own}: {}", r.1);
+    }
 }
 
 /// Two identities race for a free nick. Exactly one may win, and the stored

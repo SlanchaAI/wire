@@ -255,6 +255,10 @@ struct HandleRecord {
     /// Absent on entries written before proofs were required.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proof_ms: Option<u64>,
+    /// When this entry first named its present mailbox (unix ms). The earliest
+    /// entry speaks for the mailbox. Absent on older entries, which come first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mailbox_since_ms: Option<u64>,
 }
 
 impl HandleRecord {
@@ -346,7 +350,10 @@ impl Relay {
             released: HashMap::new(),
         };
         if let Ok(body) = tokio::fs::read_to_string(state_dir.join("released.json")).await {
-            inner.released = serde_json::from_str(&body).unwrap_or_default();
+            inner.released = serde_json::from_str(&body).unwrap_or_else(|e| {
+                eprintln!("released.json is not readable, starting without it: {e}");
+                HashMap::new()
+            });
         }
         // Reload tokens
         let token_path = state_dir.join("tokens.json");
@@ -458,8 +465,14 @@ impl Relay {
         })
     }
 
+    /// Accept directory changes signed for the address this relay listens on.
+    /// For a relay with no public URL.
+    pub fn with_bound_address(mut self, addr: std::net::SocketAddr) -> Self {
+        self.names = Arc::new(RelayNames::bound(addr));
+        self
+    }
+
     /// Set the public URLs clients reach this relay by (comma-separated).
-    /// Without them the relay accepts directory changes over loopback only.
     pub fn with_public_urls(mut self, list: &str) -> Result<Self> {
         self.names = Arc::new(RelayNames::parse(list).map_err(anyhow::Error::msg)?);
         Ok(self)
@@ -1327,14 +1340,16 @@ fn check_not_reused(
     Ok(())
 }
 
+/// Largest card a claim may carry. Ordinary cards are under 1 KB.
+const MAX_CARD_BYTES: usize = 64 * 1024;
+
 impl Relay {
-    /// Verify that `key` signed this change for this relay, just now.
+    /// Check that a proof is present, for this relay and recent. Needs no lock,
+    /// so junk requests are turned away before they touch shared state.
     #[allow(clippy::result_large_err)]
-    fn check_proof<'p>(
+    fn check_proof_present<'p>(
         &self,
         proof: Option<&'p Proof>,
-        subject: &Subject,
-        key: &[u8; 32],
     ) -> std::result::Result<&'p Proof, axum::response::Response> {
         let Some(proof) = proof else {
             return Err(refuse(
@@ -1345,43 +1360,63 @@ impl Relay {
             ));
         };
         let now = claim_proof::now_ms();
-        claim_proof::verify(proof, subject, key, &self.names, now).map_err(|why| {
-            let error = match why {
-                Refusal::WrongRelay if self.names.is_unset() => format!(
-                    "this relay does not know its public URL, so it accepts changes over loopback \
-                     only. Its operator must set WIRE_RELAY_PUBLIC_URL to include {:?}.",
-                    proof.relay
-                ),
-                Refusal::WrongRelay => format!(
-                    "this change was signed for {:?}, which is not one of this relay's addresses",
-                    proof.relay
-                ),
-                Refusal::OutsideTimeWindow => format!(
-                    "this signed change is too old or your clock is wrong: it is {} seconds away \
-                     from the relay's time, and the limit is {}",
-                    proof.issued_at_ms.abs_diff(now) / 1000,
-                    claim_proof::MAX_CLOCK_DISTANCE_MS / 1000
-                ),
-                Refusal::BadSignature => {
-                    "this change is not signed by the key that owns the directory entry".into()
-                }
-            };
-            refuse(StatusCode::FORBIDDEN, error)
-        })?;
+        claim_proof::check_relay_and_time(proof, &self.names, now)
+            .map_err(|why| self.explain(why, proof, now))?;
         Ok(proof)
     }
 
+    /// Verify that `key` signed this change for this relay, just now.
+    #[allow(clippy::result_large_err)]
+    fn check_proof<'p>(
+        &self,
+        proof: Option<&'p Proof>,
+        subject: &Subject,
+        key: &[u8; 32],
+    ) -> std::result::Result<&'p Proof, axum::response::Response> {
+        let proof = self.check_proof_present(proof)?;
+        let now = claim_proof::now_ms();
+        claim_proof::verify(proof, subject, key, &self.names, now)
+            .map_err(|why| self.explain(why, proof, now))?;
+        Ok(proof)
+    }
+
+    fn explain(&self, why: Refusal, proof: &Proof, now: u64) -> axum::response::Response {
+        let error = match why {
+            Refusal::WrongRelay if self.names.is_unset() => format!(
+                "this relay does not know its public URL, so it accepts changes only over the \
+                 address it listens on. Its operator must set WIRE_RELAY_PUBLIC_URL to include {:?}.",
+                proof.relay
+            ),
+            Refusal::WrongRelay => format!(
+                "this change was signed for {:?}, which is not one of this relay's addresses",
+                proof.relay
+            ),
+            Refusal::OutsideTimeWindow => format!(
+                "this signed change is too old or your clock is wrong: it is {} seconds away \
+                 from the relay's time, and the limit is {}",
+                proof.issued_at_ms.abs_diff(now) / 1000,
+                claim_proof::MAX_CLOCK_DISTANCE_MS / 1000
+            ),
+            Refusal::BadSignature => {
+                "this change is not signed by the key that owns the directory entry".into()
+            }
+        };
+        refuse(StatusCode::FORBIDDEN, error)
+    }
+
     /// Remember when `nick` was released, and forget releases old enough that
-    /// no earlier proof can still be fresh.
-    async fn record_release(&self, inner: &mut Inner, nick: &str, proof_ms: u64) {
+    /// no earlier proof can still be fresh. The file is replaced in one step,
+    /// so a crash leaves either the old list or the new one.
+    async fn record_release(&self, inner: &mut Inner, nick: &str, proof_ms: u64) -> Result<()> {
         let keep_from =
             claim_proof::now_ms().saturating_sub(2 * claim_proof::MAX_CLOCK_DISTANCE_MS);
         inner.released.retain(|_, t| *t >= keep_from);
         inner.released.insert(nick.to_string(), proof_ms);
-        let body = serde_json::to_vec(&inner.released).unwrap_or_default();
-        if let Err(e) = tokio::fs::write(self.state_dir.join("released.json"), body).await {
-            eprintln!("release record persist failed: {e}");
-        }
+        let body = serde_json::to_vec(&inner.released)?;
+        let tmp = self.state_dir.join("released.json.tmp");
+        tokio::fs::write(&tmp, body).await?;
+        tokio::fs::rename(&tmp, self.state_dir.join("released.json")).await?;
+        Ok(())
     }
 }
 
@@ -1430,6 +1465,12 @@ async fn handle_claim(
             })),
         )
             .into_response();
+    }
+    if serde_json::to_vec(&req.card).map_or(0, |b| b.len()) > MAX_CARD_BYTES {
+        return refuse(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("card is larger than {MAX_CARD_BYTES} bytes"),
+        );
     }
     let card_key = match crate::agent_card::verified_card_key(&req.card) {
         Ok(k) => k,
@@ -1504,18 +1545,6 @@ async fn handle_claim(
                 .into_response();
         }
     }
-    // One mailbox, one entry. The entry's key then speaks for the mailbox.
-    if inner
-        .handles
-        .values()
-        .any(|h| h.slot_id == req.slot_id && h.nick != req.nick)
-    {
-        return refuse(
-            StatusCode::CONFLICT,
-            "that mailbox already belongs to another directory entry. Run `wire rotate-slot`, then `wire up`."
-                .into(),
-        );
-    }
     let last_proof = prior_record
         .as_ref()
         .and_then(|r| r.proof_ms)
@@ -1562,6 +1591,10 @@ async fn handle_claim(
         claimed_at: now,
         discoverable,
         proof_ms: Some(proof.issued_at_ms),
+        mailbox_since_ms: match &prior_record {
+            Some(prev) if prev.slot_id == req.slot_id => prev.mailbox_since_ms,
+            _ => Some(claim_proof::now_ms()),
+        },
     };
 
     // Persist to disk first (durable), then update in-memory.
@@ -1627,11 +1660,13 @@ async fn handle_unclaim(
     let proof = serde_json::from_slice::<Value>(&body)
         .ok()
         .and_then(|v| serde_json::from_value::<Proof>(v["proof"].clone()).ok());
-    let mut inner = relay.inner.lock().await;
-    let Some(rec) = inner.handles.get(&nick) else {
+    if let Err(resp) = relay.check_proof_present(proof.as_ref()) {
+        return resp;
+    }
+    // Check the signature on a copy, without holding the lock.
+    let Some(rec) = relay.inner.lock().await.handles.get(&nick).cloned() else {
         return refuse(StatusCode::NOT_FOUND, format!("{nick:?} isn't claimed"));
     };
-    let last_proof = rec.proof_ms;
     let key = match crate::agent_card::verified_card_key(&rec.card) {
         Ok(k) => k,
         Err(e) => {
@@ -1651,16 +1686,39 @@ async fn handle_unclaim(
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    if let Err(resp) = check_not_reused(proof, last_proof) {
+    if let Err(resp) = check_not_reused(proof, rec.proof_ms) {
         return resp;
     }
-    // Remove on-disk file (best-effort — absence is fine) then in-memory entry.
-    let path = relay.state_dir.join("handles").join(format!("{nick}.json"));
-    let _ = tokio::fs::remove_file(&path).await;
-    inner.handles.remove(&nick);
-    relay
+    let mut inner = relay.inner.lock().await;
+    // Every accepted claim stores a later proof time, so an equal one means
+    // this is still the entry whose key was checked.
+    if inner.handles.get(&nick).map(|now| now.proof_ms) != Some(rec.proof_ms) {
+        return refuse(
+            StatusCode::CONFLICT,
+            "the entry changed at the same moment. Run the command again.".into(),
+        );
+    }
+    // Record the release before removing the entry. After a crash in between,
+    // the entry is still there and its owner can release it again.
+    if let Err(e) = relay
         .record_release(&mut inner, &nick, proof.issued_at_ms)
-        .await;
+        .await
+    {
+        return refuse(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("persist failed, the entry was kept: {e}"),
+        );
+    }
+    let path = relay.state_dir.join("handles").join(format!("{nick}.json"));
+    if let Err(e) = tokio::fs::remove_file(&path).await
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        return refuse(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("remove failed, the entry was kept: {e}"),
+        );
+    }
+    inner.handles.remove(&nick);
     drop(inner);
     (
         StatusCode::OK,
@@ -2434,11 +2492,20 @@ async fn responder_health_set(
             );
         }
     };
-    record.proof_ms = None;
     // Every contact holds the mailbox token. If the mailbox has a directory
-    // entry, only that entry's key may set the status shown for it.
+    // entry, only that entry's key may set the status shown for it. A contact
+    // can name the mailbox in their own entry too, so the earliest one counts.
     let mut inner = relay.inner.lock().await;
-    let owner = inner.handles.values().find(|h| h.slot_id == slot_id);
+    let last_proof = inner
+        .responder_health
+        .get(&slot_id)
+        .and_then(|r| r.proof_ms);
+    record.proof_ms = last_proof;
+    let owner = inner
+        .handles
+        .values()
+        .filter(|h| h.slot_id == slot_id)
+        .min_by_key(|h| (h.mailbox_since_ms, &h.claimed_at, &h.nick));
     if let Some(entry) = owner {
         let key = match crate::agent_card::verified_card_key(&entry.card) {
             Ok(k) => k,
@@ -2459,10 +2526,6 @@ async fn responder_health_set(
             Ok(p) => p,
             Err(resp) => return resp,
         };
-        let last_proof = inner
-            .responder_health
-            .get(&slot_id)
-            .and_then(|r| r.proof_ms);
         if let Err(resp) = check_not_reused(proof, last_proof) {
             return resp;
         }
@@ -2615,21 +2678,24 @@ pub async fn serve(bind: &str, state_dir: PathBuf) -> Result<()> {
 /// phonebook + well-known surfaces on within-machine relays.
 pub async fn serve_with_mode(bind: &str, state_dir: PathBuf, mode: ServerMode) -> Result<()> {
     let names = std::env::var("WIRE_RELAY_PUBLIC_URL").unwrap_or_default();
-    let relay = Relay::new(state_dir)
+    let mut relay = Relay::new(state_dir)
         .await?
         .with_public_urls(&names)
         .context("WIRE_RELAY_PUBLIC_URL")?;
-    if relay.names.is_unset() && !mode.local_only {
-        eprintln!(
-            "wire relay-server: WIRE_RELAY_PUBLIC_URL is not set, so directory changes are accepted over loopback only"
-        );
+    let listener = tokio::net::TcpListener::bind(bind)
+        .await
+        .with_context(|| format!("binding {bind}"))?;
+    if relay.names.is_unset() {
+        relay = relay.with_bound_address(listener.local_addr()?);
+        if !mode.local_only {
+            eprintln!(
+                "wire relay-server: WIRE_RELAY_PUBLIC_URL is not set, so directory changes are accepted only over the address it listens on"
+            );
+        }
     }
     relay.spawn_pair_sweeper();
     relay.spawn_counter_persister();
     let app = relay.clone().router_with_mode(mode);
-    let listener = tokio::net::TcpListener::bind(bind)
-        .await
-        .with_context(|| format!("binding {bind}"))?;
     if mode.local_only {
         eprintln!(
             "wire relay-server (LOCAL-ONLY) listening on {bind} — phonebook + well-known endpoints disabled"
