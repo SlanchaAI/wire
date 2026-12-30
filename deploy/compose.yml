@@ -14,6 +14,10 @@ services:
       - "127.0.0.1:8770:8770"
     volumes:
       - relay-state:/data
+    environment:
+      # Public URL(s) clients use, comma-separated, e.g. https://relay.example.
+      # Empty means directory changes are accepted over loopback only.
+      WIRE_RELAY_PUBLIC_URL: ${WIRE_RELAY_PUBLIC_URL:-}
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "wire", "--version"]   # distroless has no curl; existence check

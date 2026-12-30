@@ -749,7 +749,12 @@ pub(super) fn cmd_responder_set(status: &str, reason: Option<&str>, as_json: boo
         record["last_success_at"] = json!(now);
     }
     let client = crate::relay_client::RelayClient::new(&relay_url);
-    let saved = client.responder_health_set(&slot_id, &slot_token, &record)?;
+    let saved = client.responder_health_set(
+        &slot_id,
+        &slot_token,
+        &record,
+        &config::read_private_key()?,
+    )?;
     if as_json {
         println!("{}", serde_json::to_string(&saved)?);
     } else {

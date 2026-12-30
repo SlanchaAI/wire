@@ -33,6 +33,9 @@ primary_region = "iad"   # change if your CF edge sits elsewhere (sjc / fra / et
 # of truth for environment.
 WIRE_HOME = "/data"
 RUST_LOG = "wire=info"
+# Public URLs of this relay, comma-separated. Clients sign directory changes
+# for the relay they talk to, and any URL not listed here is refused.
+WIRE_RELAY_PUBLIC_URL = "https://wireup.net"
 
 [http_service]
 internal_port = 8770

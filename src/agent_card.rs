@@ -493,6 +493,11 @@ pub fn card_dh_pubkey(card: &AgentCard) -> Option<&str> {
 /// Verify a signed card. Picks the first verify_key, validates the
 /// signature over `card_canonical(card)` (stripped of `signature`).
 pub fn verify_agent_card(card: &AgentCard) -> Result<(), CardError> {
+    verified_card_key(card).map(|_| ())
+}
+
+/// Same checks as [`verify_agent_card`], returning the key that passed them.
+pub fn verified_card_key(card: &AgentCard) -> Result<[u8; 32], CardError> {
     let signature_b64 = card
         .get("signature")
         .and_then(Value::as_str)
@@ -541,7 +546,7 @@ pub fn verify_agent_card(card: &AgentCard) -> Result<(), CardError> {
     if !did_commits_to_key(did, &pk_arr) {
         return Err(CardError::DidKeyMismatch);
     }
-    Ok(())
+    Ok(pk_arr)
 }
 
 /// 6-digit bilateral SAS over two raw 32-byte public keys.

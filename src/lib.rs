@@ -14,6 +14,7 @@ pub mod agent_card;
 pub mod blocklist;
 pub mod canonical;
 pub mod character;
+pub mod claim_proof;
 pub mod cli;
 pub mod config;
 pub mod daemon_stream;

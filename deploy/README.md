@@ -35,6 +35,7 @@ docker buildx build --platform linux/amd64,linux/arm64 -t wire:local --load .
 ```bash
 docker run -d --name wire-relay \
   -v wire-relay-state:/data \
+  -e WIRE_RELAY_PUBLIC_URL=https://relay.example \
   -p 127.0.0.1:8770:8770 \
   --memory=1g --cpus=0.5 \
   --restart=unless-stopped \

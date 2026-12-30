@@ -50,10 +50,10 @@ boot_relay_on() {
     lsof -ti "tcp:$port" 2>/dev/null | while read -r _p; do kill "$_p" 2>/dev/null || true; done
   fi
   local home="$_IT_TMP/relay-$port"; mkdir -p "$home"
-  WIRE_HOME="$home" "$WIRE" relay-server --bind "$host:$port" "$@" \
+  local url="http://$host:$port" i
+  WIRE_HOME="$home" WIRE_RELAY_PUBLIC_URL="$url" "$WIRE" relay-server --bind "$host:$port" "$@" \
     >"$_IT_TMP/relay-$port.log" 2>&1 &
   _IT_PIDS="$_IT_PIDS $!"
-  local url="http://$host:$port" i
   for i in $(seq 1 40); do
     curl -fsS "$url/healthz" >/dev/null 2>&1 && { echo "$url"; return 0; }
     sleep 0.25

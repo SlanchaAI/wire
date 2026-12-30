@@ -19,6 +19,8 @@ Wants=network-online.target
 [Service]
 Type=simple
 Environment=WIRE_HOME=%h/.local/state/wire-relay-host
+# The URL clients use. Without it, directory changes work over loopback only.
+#Environment=WIRE_RELAY_PUBLIC_URL=https://relay.example
 ExecStartPre=/bin/mkdir -p %h/.local/state/wire-relay-host/state/wire-relay
 ExecStart=%h/.local/bin/wire relay-server --bind 127.0.0.1:8770
 Restart=on-failure
