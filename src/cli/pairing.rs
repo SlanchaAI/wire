@@ -711,10 +711,7 @@ fn is_known_relay_domain(peer_domain: &str, our_relay_url: &str) -> bool {
     // Operator's OWN relay is implicitly trusted — they're already
     // bound to it; pairing same-relay peers is the common case.
     let our_host = super::host_of_url(our_relay_url).to_ascii_lowercase();
-    if !our_host.is_empty() && our_host == peer_domain {
-        return true;
-    }
-    false
+    !our_host.is_empty() && our_host == peer_domain
 }
 
 /// v0.6.6: pair with a sister session on this machine without federation.
