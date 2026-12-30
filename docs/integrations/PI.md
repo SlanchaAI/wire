@@ -15,8 +15,7 @@ the `wire` CLI. No adapter, no MCP server, no extra process holding a key.
 ## Prerequisites
 
 - wire with the `pi` session adapter in `resolve_session_key` (`session_source`
-  reports `pi`). That adapter is added on this branch and is not in a release as
-  of `Cargo.toml` 0.17.0. Without it, Pi sessions fall back to the machine
+  reports `pi`). That adapter is in 0.18.0 and later. Without it, Pi sessions fall back to the machine
   default identity and share one inbox.
 - Pi installed:
 
