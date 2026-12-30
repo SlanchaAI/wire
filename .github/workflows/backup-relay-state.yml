@@ -1,18 +1,30 @@
 name: backup wireup-relay /data
-# Nightly snapshot of the wireup-relay Fly volume mounted at /data.
+# Nightly encrypted snapshot of the wireup-relay Fly volume mounted at /data.
 # - tars /data on the machine via `flyctl ssh console -C tar ...`
 # - downloads the tar into the runner
-# - uploads as a GitHub Actions artifact (90-day retention)
+# - encrypts it with age to the public key in the Actions variable
+#   RELAY_BACKUP_AGE_RECIPIENT, then deletes the unencrypted tar
+# - uploads only the encrypted file as an Actions artifact (90-day retention)
 #
-# Restore path:
-#   gh run download <run-id> -n wireup-relay-data
-#   flyctl ssh sftp shell -a wireup-relay <<< 'put data.tar.gz /data/'
-#   flyctl ssh console -a wireup-relay -C 'tar xzf /data/data.tar.gz -C /data/'
+# GitHub holds the public key only. The private key stays with the relay
+# operator: lose it and no backup can be read. Without the variable the job
+# stops before it touches the relay.
 #
-# Why not R2/S3: those need a new account + creds. GHA artifacts count toward
-# pooled Actions storage, although this public repo currently receives a full
-# billing discount. They survive 90 days without adding operational surface.
-# Switch to R2 when the relay holds anything that matters past 90 days.
+# Key setup, once:
+#   age-keygen -o relay-backup.key          # age 1.4.0 or later
+#   gh variable set RELAY_BACKUP_AGE_RECIPIENT -R SlanchaAI/wire \
+#     --body "$(age-keygen -y relay-backup.key)"
+#   Store relay-backup.key in the password manager, then delete the file.
+#
+# Restore:
+#   gh run download <run-id> -R SlanchaAI/wire -n wireup-relay-data-<run-id>
+#   age --decrypt --identity relay-backup.key -o data.tar.gz wireup-relay-data.tar.gz.age
+#   flyctl ssh sftp put -a wireup-relay data.tar.gz /tmp/data.tar.gz
+#   flyctl ssh console -a wireup-relay -C 'tar xzf /tmp/data.tar.gz -C /data'
+#   flyctl apps restart wireup-relay
+#   flyctl ssh console -a wireup-relay -C 'rm -f /tmp/data.tar.gz'
+# Restart straight after unpacking: the relay reads its state only at boot, and
+# a running relay writes its old token table back on the next slot allocation.
 
 on:
   schedule:
@@ -24,46 +36,71 @@ permissions:
 
 jobs:
   snapshot:
-    name: tar /data → artifact
+    name: encrypt /data → artifact
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: superfly/flyctl-actions/setup-flyctl@master
+      - name: require the backup public key
+        env:
+          RECIPIENT: ${{ vars.RELAY_BACKUP_AGE_RECIPIENT }}
+        run: |
+          : "${RECIPIENT:?set the Actions variable RELAY_BACKUP_AGE_RECIPIENT to an age public key}"
+
+      - name: install age
+        # Pinned by checksum. Ubuntu's packaged age (1.1.1) cannot encrypt to the
+        # post-quantum keys that current age-keygen makes.
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/age.tar.gz" \
+            https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-linux-amd64.tar.gz
+          echo "63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd  $RUNNER_TEMP/age.tar.gz" | sha256sum -c -
+          sudo tar xzf "$RUNNER_TEMP/age.tar.gz" -C /usr/local/bin --strip-components=1 age/age
+
+      - uses: superfly/flyctl-actions/setup-flyctl@ed8efb33836e8b2096c7fd3ba1c8afe303ebbff1 # 1.6
+        with:
+          version: 0.5.44
 
       - name: tar /data on the Fly machine
         env:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
         run: |
           set -euo pipefail
-          # tar to /tmp (ephemeral) so the volume itself isn't polluted
-          flyctl ssh console -a wireup-relay -C "sh -c 'cd /data && tar czf /tmp/data-snapshot.tar.gz . && ls -la /tmp/data-snapshot.tar.gz'"
+          # tar to /tmp (ephemeral) so the volume itself isn't polluted.
+          # tar exits 1 when a live file grows during the read. The relay appends
+          # to its files all the time, so accept 1 and fail on 2 or more.
+          flyctl ssh console -a wireup-relay -C "sh -c 'cd /data && { tar czf /tmp/data-snapshot.tar.gz . || [ \$? -eq 1 ]; }'"
 
       - name: copy tar from machine → runner
         env:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
         run: |
           set -euo pipefail
-          mkdir -p artifact
-          flyctl ssh sftp get -a wireup-relay /tmp/data-snapshot.tar.gz artifact/data-snapshot.tar.gz
-          ls -la artifact/
+          mkdir -p "$RUNNER_TEMP/plain"
+          flyctl ssh sftp get -a wireup-relay /tmp/data-snapshot.tar.gz "$RUNNER_TEMP/plain/data.tar.gz"
 
-      - name: stamp metadata
+      - name: check and encrypt
+        env:
+          RECIPIENT: ${{ vars.RELAY_BACKUP_AGE_RECIPIENT }}
         run: |
           set -euo pipefail
-          cd artifact
-          {
-            echo "snapshot_taken_at_utc: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-            echo "github_run_id: ${{ github.run_id }}"
-            echo "tarball_sha256: $(sha256sum data-snapshot.tar.gz | awk '{print $1}')"
-            echo "tarball_size_bytes: $(stat -c%s data-snapshot.tar.gz)"
-          } > METADATA.txt
-          cat METADATA.txt
+          plain="$RUNNER_TEMP/plain/data.tar.gz"
+          # The relay boots with an empty token table if tokens.json is cut short,
+          # so refuse such a snapshot. Discard all output: the file is secret.
+          if ! tar xzOf "$plain" ./state/wire-relay/tokens.json 2>/dev/null | jq -e 'length > 0' >/dev/null 2>&1; then
+            echo "::error::snapshot has no readable token table"
+            exit 1
+          fi
+          mkdir -p encrypted
+          age --encrypt --recipient "$RECIPIENT" --output encrypted/wireup-relay-data.tar.gz.age "$plain"
+          rm -rf "$RUNNER_TEMP/plain"
+          ls -l encrypted/
 
-      - name: upload artifact
+      - name: upload encrypted artifact
         uses: actions/upload-artifact@v7
         with:
           name: wireup-relay-data-${{ github.run_id }}
-          path: artifact/
+          path: encrypted/wireup-relay-data.tar.gz.age
+          if-no-files-found: error
           retention-days: 90
 
       - name: clean up tar on machine
