@@ -1204,8 +1204,15 @@ pub(crate) fn cmd_claim(
     // (back-compat); Some(false) for `--hidden`. Relays older than
     // v0.5.19 ignore the field, so this is safe to always send.
     let discoverable = if hidden { Some(false) } else { None };
-    let resp =
-        client.handle_claim_v2(nick, &slot_id, &slot_token, public_url, &card, discoverable)?;
+    let resp = client.handle_claim_v2(
+        nick,
+        &slot_id,
+        &slot_token,
+        public_url,
+        &card,
+        discoverable,
+        &config::read_private_key()?,
+    )?;
 
     if as_json {
         println!(
@@ -1247,7 +1254,7 @@ pub(crate) fn cmd_unclaim(relay_override: Option<&str>, as_json: bool) -> Result
         crate::pair_invite::ensure_self_with_relay(relay_override)?;
     let handle = crate::agent_card::display_handle_from_did(&did).to_string();
     let client = crate::relay_client::RelayClient::new(&relay_url);
-    let resp = client.handle_unclaim(&handle, &slot_token)?;
+    let resp = client.handle_unclaim(&handle, &slot_token, &config::read_private_key()?)?;
     if as_json {
         println!(
             "{}",
@@ -1330,7 +1337,7 @@ fn republish_card_to_phonebook() -> Vec<String> {
     if persona.is_empty() {
         return Vec::new();
     }
-    let Ok(state) = config::read_relay_state() else {
+    let (Ok(state), Ok(key)) = (config::read_relay_state(), config::read_private_key()) else {
         return Vec::new();
     };
     let mut published = Vec::new();
@@ -1343,7 +1350,15 @@ fn republish_card_to_phonebook() -> Vec<String> {
         }
         let client = crate::relay_client::RelayClient::new(&ep.relay_url);
         if client
-            .handle_claim_v2(&persona, &ep.slot_id, &ep.slot_token, None, &card, None)
+            .handle_claim_v2(
+                &persona,
+                &ep.slot_id,
+                &ep.slot_token,
+                None,
+                &card,
+                None,
+                &key,
+            )
             .is_ok()
         {
             published.push(ep.relay_url.clone());

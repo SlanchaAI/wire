@@ -95,6 +95,13 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v5
+
+      - name: Take the notes from the changelog
+        run: |
+          awk -v h="## [$GITHUB_REF_NAME]" 'index($0, h) == 1 { on = 1; next } on && /^## \[/ { exit } on' CHANGELOG.md > notes.md
+          [ -s notes.md ] || echo "See CHANGELOG.md." > notes.md
+
       - uses: actions/download-artifact@v8
         with:
           path: artifacts
@@ -106,7 +113,7 @@ jobs:
           files: artifacts/*
           draft: false
           prerelease: ${{ contains(github.ref, '-rc') || contains(github.ref, '-beta') || contains(github.ref, '-alpha') }}
-          generate_release_notes: true
+          body_path: notes.md
 
   publish-crates-io:
     name: cargo publish (crates.io)

@@ -10,7 +10,38 @@ the PR description linked in each section.
 
 ## [Unreleased]
 
+## [v0.18.0] — 2026-12-30
+
+### Upgrading
+
+- **Run `wire upgrade`, then repeat the command**, if a relay answers "this relay needs a newer wire". Sending and receiving work with older versions, but claiming, changing or releasing a handle does not. `wireup.net` runs this version. Inside an agent, also reconnect its wire MCP server or restart the agent, because it keeps running the old version until then.
+- **If `wire pull` says "unknown slot"**, the relay no longer has your mailbox. Make a new one. For `wireup.net`:
+
+  ```
+  wire upgrade
+  wire bind-relay https://wireup.net --migrate-pinned
+  wire up
+  ```
+
+  Then connect to each contact again, once they have done the same. They may have to accept:
+
+  ```
+  wire dial <contact>@wireup.net
+  ```
+
+  Each agent session has its own mailbox, so run these inside each one. If the relay says "Too Many Requests", wait a minute and repeat the command. Your name, your key and the messages on your computer stay. Groups must be made again.
+- **If sending says `slot_stale`**, it is your contact's mailbox that is gone, not yours. They make a new one as above, then you `wire dial` them again.
+- **If you run a relay**, set `WIRE_RELAY_PUBLIC_URL` to the URL your users type, unless they use the address it listens on. See INSTALL.md.
+
+### Changed
+
+- **Directory changes now need proof from the card's own key.** Claiming, moving or releasing a handle, and setting the responder status of a claimed mailbox, carry a signature that covers the change, the relay and the time. The computer's clock must be within 5 minutes of the relay's. This version still works with older relays.
+- **Cards may be at most 64 KB** in a claim.
+
 ### Added
+
+- **Live operator dashboard** (`wire dash --web`, #374): shows the wire sessions on this machine.
+- **Codex and Gemini plugin manifests**, and a separate identity for each Codex thread.
 
 - **OpenCode gets per-session wire identities via a shipped plugin** (#92 follow-on): OpenCode forwards no session-id env var to spawned MCP servers — measured on 1.18.25, the MCP child sees only `OPENCODE`/`OPENCODE_PID` — so every `wire mcp` boot either reused one static key across all sessions or minted a throwaway identity per launch (one box measured 8,861 by-key homes). The gap cannot be closed from wire's side, because the key must exist before `wire mcp` execs. But OpenCode fires `session.created` ~0.5s *before* booting local MCP servers (measured 16:03:39.600Z → 16:03:40.101Z), and its plugin system runs in-process with a `config` hook that can still mutate the MCP env in that window. Ships **`opencode-plugin/wire-session.js`**: drop it in `~/.config/opencode/plugin/` and each OpenCode session resolves `WIRE_SESSION_ID=opencode-<sessionID>` — so birth identity and resume identity are the same key (`-c`/`-s` included), and no two sessions share one inbox. Resolution priority: exported `WIRE_SESSION_ID` (pinned persona wins) → first top-level `session.created`/`session.updated` event → `-s <id>` argv or `-c` resolved read-only against `opencode.db` (newest top-level session for the cwd; `--fork` gets a fresh key) → fresh UUID, which yields a new persona rather than ever a foreign one. Live-verified with `opencode run` + `wire_wire_whoami`: fresh→`-s` resume kept one persona; fresh→`-c`×2 kept one persona; consecutive fresh runs differed; exported `WIRE_SESSION_ID` overrode all of it. A lost event race falls back to the UUID path — a new persona, never a wrong one. `docs/integrations/OPENCODE.md` rewritten against what was measured.
 - **Pi (the coding agent) is a first-class session host, with no MCP in the loop** (#351 follow-on): Pi has no MCP client — its README says "No MCP." — so every Pi story in this repo routed through the third-party `pi-mcp-adapter`, and `wire setup`'s Pi target wrote `~/.pi/agent/mcp.json`, a file Pi proper never reads. Neither the adapter nor that file existed on a box with Pi installed, so the documented path had never actually worked. Pi *does* forward a session id: its `bash`/`powershell` tools inject `PI_SESSION_ID` when spawned with a session context (`core/tools/bash.js` → `resolveSpawnContext`, gated on `exposeSessionEnvironment`, default on). Added `PI_SESSION_ID` to `resolve_session_key` at priority 3 (label `pi`), between Claude Code and Codex, so a Pi shell resolves `sessions/by-key/<hash>` instead of falling through to the machine default and sharing one inbox with every other session on the box. Two invariants the tests lock: `PI_SESSION_ID` outranks `CODEX`/`COPILOT`/`VSCODE` (a stray host id must not steal a Pi session's identity), and **home parity** — one id string resolves to one home whether it arrives as `PI_SESSION_ID` or `WIRE_SESSION_ID`, which is what lets the package pin the key itself (Pi does not put `PI_SESSION_ID` in an extension's own env, and deletes it for context-less shells). Ships **`pi-plugin/`**: a Pi package with 13 native tools over the wire CLI, a `wire-pi` skill, and `/wire-watch` for the session-lifetime inbox stream; `wire_accept` and `wire_setup` are consent-gated so nothing mints a relay claim or grants peer access on an agent's initiative. Verified through the real tool path (`pi install ./pi-plugin`, then `wire_whoami` → a real persona; a no-identity run returned guidance and created nothing). `docs/integrations/PI.md` rewritten against what was verified; `docs/PLUGIN.md` gained the Pi section it lacked.
@@ -18,6 +49,10 @@ the PR description linked in each section.
 - **`wire session migrate` — pre-RFC-006 named homes are reachable again**: RFC-006 Part A made `sessions/by-key/<hash>` the one layout and the readers followed (`list_sessions` scans `by-key` only; `session_dir` hashes into `by-key`), but homes still sitting at `sessions/<name>` were left unreachable with an intact keypair. The failure is quiet and the error message sends you the wrong way: the registry entry still resolves (`wire session current` names the project, `wire session env <name>` looks like the right command), but that command answers `no session named "slancha-api" on this machine` while the keypair for that exact name sits on disk one directory level up — so the next `wire up` mints a **second** identity for a project that already has one. Reads as "the cwd registry names a different agent than my session." The new verb renames the home into the 1.0 layout so `session list`, `session env` and `session destroy` reach it again, and prints the rollback. Dry-run by default; refuses when the by-key target exists (two homes are two identities — merging orphans one's pairings), when the legacy daemon pid is alive, or for any name that is not a plain single component (the by-key home derives from the *sanitized* form, so a name that changes under sanitizing would move to a home its name does not hash to; a path-shaped name would escape the sessions root). Verified in a temp root: invisible before, listed after, same handle through the new home, re-run is a no-op, planted collision refuses.
 
 ### Fixed
+
+- **A relay replaces directory entries and its mailbox table in one step.** A full disk or a kill during a write could lose them at the next start.
+- **The number of sync daemons is bounded**, and idle ones stop.
+- **Goose sessions keep one identity** across restarts (#377).
 
 - **Persona collisions no longer resolve in readdir order** (#351 follow-on): a persona nickname is `ADJECTIVES[243] × NOUNS[242]` = 58,806 names seeded from the DID's 8-hex fingerprint suffix, and v0.11 made that nickname the addressable handle baked into the DID — so collision odds hit 50% at ~285 identities. Measured on one box: **8,861 initialized session homes, 566 handle groups already shared by two different DIDs** (e.g. `did:wire:agate-heron-aead0646` / `did:wire:agate-heron-4c4d66bc`). `resolve_local_sister` returned the **first** match in `read_dir` order, so `wire dial <nick>` could pair with, and `wire send <nick>` could write signed events to, whichever of two identities the filesystem enumerated first. It now returns `Unique | Ambiguous`, and `resolve_local_sister_unique` refuses to guess at all four acting call sites (send's auto-pair, dial's resolution ladder, both `wire add` branches), listing a remedy per candidate. Two details that would each have silently defeated the guard: `list_sessions` overrides `name` to the persona handle, so colliding homes arrive with an *identical* `name` (dedupe keys on `home_dir`, not `name`); and the first remedy printed was a dead end — neither the by-key home nor a full DID was matched by `resolve_local_sister` or `resolve_local_session`, so both now match both, the unique token is the home, and both printed forms were confirmed to resolve. One identity at two homes collapses to `Unique` rather than a refusal (one agent is not a choice between agents); measured first, so that case is prevented, not observed.
 

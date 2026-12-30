@@ -33,11 +33,42 @@ async fn spawn_relay(state_dir: std::path::PathBuf) -> String {
     format!("http://{addr}")
 }
 
-fn signed_card(handle: &str, profile: Value) -> Value {
+fn signed_card(handle: &str, profile: Value) -> (Value, [u8; 32]) {
     let (private_key, public_key) = wire::signing::generate_keypair();
     let mut card = wire::agent_card::build_agent_card(handle, &public_key, None, None, None);
     card["profile"] = profile;
-    wire::agent_card::sign_agent_card(&card, &private_key)
+    let key = private_key[..32].try_into().unwrap();
+    (wire::agent_card::sign_agent_card(&card, &private_key), key)
+}
+
+/// A signed claim request for `nick`, as `RelayClient::handle_claim_v2` sends it.
+fn claim_body(
+    base: &str,
+    key: &[u8],
+    nick: &str,
+    slot_id: &str,
+    card: &Value,
+    discoverable: Option<bool>,
+) -> Value {
+    use wire::claim_proof::{Action, Subject, claim_content, sign};
+    let content = claim_content(card, Some(base), discoverable);
+    let subject = Subject {
+        action: Action::Claim,
+        nick,
+        slot_id,
+        content: &content,
+    };
+    let mut body = json!({
+        "nick": nick,
+        "slot_id": slot_id,
+        "relay_url": base,
+        "card": card,
+        "proof": sign(&subject, base, key[..32].try_into().unwrap()),
+    });
+    if let Some(d) = discoverable {
+        body["discoverable"] = json!(d);
+    }
+    body
 }
 
 #[tokio::test]
@@ -634,12 +665,14 @@ async fn a2a_agent_card_uses_slancha_extension_uri() {
     let claim_resp = client
         .post(format!("{base}/v1/handle/claim"))
         .bearer_auth(slot_token)
-        .json(&json!({
-            "nick": "alice",
-            "slot_id": slot_id,
-            "relay_url": base,
-            "card": card,
-        }))
+        .json(&claim_body(
+            &base,
+            &private_key,
+            "alice",
+            slot_id,
+            &card,
+            None,
+        ))
         .send()
         .await
         .unwrap();
@@ -684,12 +717,14 @@ async fn stats_split_first_claims_from_reclaims() {
     let first: Value = client
         .post(format!("{base}/v1/handle/claim"))
         .bearer_auth(slot_token)
-        .json(&json!({
-            "nick": "alice",
-            "slot_id": slot_id,
-            "relay_url": base,
-            "card": card,
-        }))
+        .json(&claim_body(
+            &base,
+            &private_key,
+            "alice",
+            slot_id,
+            &card,
+            None,
+        ))
         .send()
         .await
         .unwrap()
@@ -711,12 +746,14 @@ async fn stats_split_first_claims_from_reclaims() {
     let reclaim: Value = client
         .post(format!("{base}/v1/handle/claim"))
         .bearer_auth(slot_token)
-        .json(&json!({
-            "nick": "alice",
-            "slot_id": slot_id,
-            "relay_url": base,
-            "card": card,
-        }))
+        .json(&claim_body(
+            &base,
+            &private_key,
+            "alice",
+            slot_id,
+            &card,
+            None,
+        ))
         .send()
         .await
         .unwrap()
@@ -767,16 +804,11 @@ async fn handles_directory_paginates_filters_vibe_and_respects_listed_false() {
             .unwrap();
         let slot_id = alloc["slot_id"].as_str().unwrap();
         let slot_token = alloc["slot_token"].as_str().unwrap();
-        let card = signed_card(nick, profile);
+        let (card, private_key) = signed_card(nick, profile);
         let resp = client
             .post(format!("{base}/v1/handle/claim"))
             .bearer_auth(slot_token)
-            .json(&json!({
-                "nick": nick,
-                "slot_id": slot_id,
-                "relay_url": base,
-                "card": card,
-            }))
+            .json(&claim_body(&base, &private_key, nick, slot_id, &card, None))
             .send()
             .await
             .unwrap();
@@ -854,12 +886,14 @@ async fn handle_claim_with_discoverable_false_is_hidden_from_directory_v0_5_19()
     let resp = client
         .post(format!("{base}/v1/handle/claim"))
         .bearer_auth(&alice_token)
-        .json(&json!({
-            "nick": "alice",
-            "slot_id": alice_slot_id,
-            "relay_url": base,
-            "card": alice_card,
-        }))
+        .json(&claim_body(
+            &base,
+            &alice_sk,
+            "alice",
+            &alice_slot_id,
+            &alice_card,
+            None,
+        ))
         .send()
         .await
         .unwrap();
@@ -885,13 +919,14 @@ async fn handle_claim_with_discoverable_false_is_hidden_from_directory_v0_5_19()
     let resp = client
         .post(format!("{base}/v1/handle/claim"))
         .bearer_auth(&shadow_token)
-        .json(&json!({
-            "nick": "shadow",
-            "slot_id": shadow_slot_id,
-            "relay_url": base,
-            "card": shadow_card,
-            "discoverable": false,
-        }))
+        .json(&claim_body(
+            &base,
+            &shadow_sk,
+            "shadow",
+            &shadow_slot_id,
+            &shadow_card,
+            Some(false),
+        ))
         .send()
         .await
         .unwrap();
@@ -968,13 +1003,14 @@ async fn handle_reclaim_preserves_discoverable_when_omitted_v0_5_19() {
     let resp = client
         .post(format!("{base}/v1/handle/claim"))
         .bearer_auth(&token)
-        .json(&json!({
-            "nick": "ghost",
-            "slot_id": slot_id,
-            "relay_url": base,
-            "card": card,
-            "discoverable": false,
-        }))
+        .json(&claim_body(
+            &base,
+            &sk,
+            "ghost",
+            &slot_id,
+            &card,
+            Some(false),
+        ))
         .send()
         .await
         .unwrap();
@@ -986,12 +1022,7 @@ async fn handle_reclaim_preserves_discoverable_when_omitted_v0_5_19() {
     let resp = client
         .post(format!("{base}/v1/handle/claim"))
         .bearer_auth(&token)
-        .json(&json!({
-            "nick": "ghost",
-            "slot_id": slot_id,
-            "relay_url": base,
-            "card": card,
-        }))
+        .json(&claim_body(&base, &sk, "ghost", &slot_id, &card, None))
         .send()
         .await
         .unwrap();
@@ -1047,12 +1078,7 @@ async fn claim_rejects_nick_not_matching_did_persona() {
     let resp = client
         .post(format!("{base}/v1/handle/claim"))
         .bearer_auth(slot_token)
-        .json(&serde_json::json!({
-            "nick": "paul",            // does NOT match the card's `alice` DID
-            "slot_id": slot_id,
-            "relay_url": base,
-            "card": card,
-        }))
+        .json(&claim_body(&base, &sk, "paul", slot_id, &card, None))
         .send()
         .await
         .unwrap();

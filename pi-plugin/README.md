@@ -66,9 +66,8 @@ wire keys identity to the Pi session id:
   the root, and N Pi sessions under one shared root stay N identities. Collapsing
   them was the bug; `wireEnv` in `extensions/wire.ts` carries the note.
 
-Requires wire with the `pi` session adapter. That adapter is added on this branch
-and is not in a release as of `Cargo.toml` 0.17.0; without it a Pi session falls
-back to the machine default identity.
+Requires wire with the `pi` session adapter. That adapter is in 0.18.0
+and later; without it a Pi session falls back to the machine default identity.
 
 ## Why not the MCP route
 

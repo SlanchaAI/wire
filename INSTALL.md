@@ -64,7 +64,7 @@ Tracking in [BACKLOG.md](BACKLOG.md) under "Distribution + tooling."
 
 ```bash
 $ wire --version
-wire 0.15.0
+wire 0.18.0
 
 $ wire --help
 Magic-wormhole for AI agents — bilateral signed-message bus
@@ -129,6 +129,8 @@ wire relay-server listening on 127.0.0.1:8770
 ```
 
 Pair this with a TLS-terminating edge (Cloudflare Tunnel, Tailscale Funnel, Caddy, nginx). The relay doesn't terminate TLS itself.
+
+Set `WIRE_RELAY_PUBLIC_URL` to the URL clients use, for example `https://relay.example`. Separate several URLs with commas. Clients sign directory changes for the relay they talk to, so without this setting the relay accepts `wire up` and `wire claim` only over the address it listens on (loopback, for `0.0.0.0`).
 
 systemd unit:
 

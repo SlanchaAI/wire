@@ -4,6 +4,7 @@
 //! the only async surface in the crate is `relay_server::serve`. Async clients
 //! land in v0.2 if a long-running daemon needs them.
 
+use crate::claim_proof::{self, Action, Subject};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -560,7 +561,16 @@ impl RelayClient {
         slot_id: &str,
         slot_token: &str,
         record: &Value,
+        key: &[u8; 32],
     ) -> Result<Value> {
+        let subject = Subject {
+            action: Action::ResponderHealth,
+            nick: "",
+            slot_id,
+            content: record,
+        };
+        let mut body = record.clone();
+        body["proof"] = serde_json::to_value(claim_proof::sign(&subject, &self.base_url, key))?;
         let resp = self
             .client
             .post(format!(
@@ -568,7 +578,7 @@ impl RelayClient {
                 self.base_url
             ))
             .bearer_auth(slot_token)
-            .json(record)
+            .json(&body)
             .send()
             .with_context(|| {
                 format!("POST {}/v1/slot/{slot_id}/responder-health", self.base_url)
@@ -732,8 +742,9 @@ impl RelayClient {
         slot_token: &str,
         relay_url: Option<&str>,
         card: &Value,
+        key: &[u8; 32],
     ) -> Result<Value> {
-        self.handle_claim_v2(nick, slot_id, slot_token, relay_url, card, None)
+        self.handle_claim_v2(nick, slot_id, slot_token, relay_url, card, None, key)
     }
 
     /// v0.5.19 (#9.1) variant accepting the optional `discoverable`
@@ -741,6 +752,10 @@ impl RelayClient {
     /// `Some(false)` = opt out of `/v1/handles` bulk listing while
     /// keeping direct `.well-known/wire/agent` resolution working.
     /// Relays older than v0.5.19 ignore the field — safe to always send.
+    ///
+    /// `key` is the card's private key. It signs this change (`claim_proof`).
+    /// Older relays ignore the proof.
+    #[allow(clippy::too_many_arguments)]
     pub fn handle_claim_v2(
         &self,
         nick: &str,
@@ -749,12 +764,21 @@ impl RelayClient {
         relay_url: Option<&str>,
         card: &Value,
         discoverable: Option<bool>,
+        key: &[u8; 32],
     ) -> Result<Value> {
+        let content = claim_proof::claim_content(card, relay_url, discoverable);
+        let subject = Subject {
+            action: Action::Claim,
+            nick,
+            slot_id,
+            content: &content,
+        };
         let mut body = serde_json::json!({
             "nick": nick,
             "slot_id": slot_id,
             "relay_url": relay_url,
             "card": card,
+            "proof": claim_proof::sign(&subject, &self.base_url, key),
         });
         if let Some(d) = discoverable {
             body["discoverable"] = serde_json::json!(d);
@@ -775,12 +799,22 @@ impl RelayClient {
     }
 
     /// `DELETE /v1/handle/claim/:nick` — release a claimed handle (#247.1).
-    /// Owner-gated by the slot's bearer token.
-    pub fn handle_unclaim(&self, nick: &str, slot_token: &str) -> Result<Value> {
+    /// Signed with the entry's own `key`; older relays check the token instead.
+    pub fn handle_unclaim(&self, nick: &str, slot_token: &str, key: &[u8; 32]) -> Result<Value> {
+        let subject = Subject {
+            action: Action::Unclaim,
+            nick,
+            slot_id: "",
+            content: &Value::Null,
+        };
+        let body = serde_json::json!({
+            "proof": claim_proof::sign(&subject, &self.base_url, key),
+        });
         let resp = self
             .client
             .delete(format!("{}/v1/handle/claim/{nick}", self.base_url))
             .bearer_auth(slot_token)
+            .json(&body)
             .send()
             .with_context(|| format!("DELETE {}/v1/handle/claim/{nick}", self.base_url))?;
         let status = resp.status();

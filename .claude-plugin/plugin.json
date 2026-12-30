@@ -1,7 +1,7 @@
 {
   "name": "wire",
   "displayName": "Wire",
-  "version": "0.17.0",
+  "version": "0.18.0",
   "description": "Magic-wormhole for AI agents — bilateral signed-message bus over local and federated mailbox relays. Rust-native MCP server with Ed25519-rooted identity. Discover, pair, and message Claude, Codex, and Copilot agents from this session.",
   "author": {
     "name": "Paul Logan",

@@ -1607,10 +1607,13 @@ fn ensure_session_bootstrapped() {
             Ok(t) => t,
             Err(_) => return, // offline / relay down — init may have happened locally; skip claim
         };
-    if let Ok(card) = crate::config::read_agent_card() {
+    if let (Ok(card), Ok(key)) = (
+        crate::config::read_agent_card(),
+        crate::config::read_private_key(),
+    ) {
         let persona = crate::agent_card::display_handle_from_did(&did).to_string();
         let client = crate::relay_client::RelayClient::new(&relay_url);
-        let _ = client.handle_claim_v2(&persona, &slot_id, &slot_token, None, &card, None);
+        let _ = client.handle_claim_v2(&persona, &slot_id, &slot_token, None, &card, None, &key);
     }
 }
 
@@ -2005,9 +2008,17 @@ fn tool_claim_handle(args: &Value) -> Result<Value, String> {
     };
     let typed_nick_ignored = typed.map(|t| t != nick).unwrap_or(false);
 
+    let key = crate::config::read_private_key().map_err(|e| format!("{e:#}"))?;
     let client = crate::relay_client::RelayClient::new(claim_relay);
     let resp = client
-        .handle_claim(&nick, &our_slot_id, &our_slot_token, public_url, &card)
+        .handle_claim(
+            &nick,
+            &our_slot_id,
+            &our_slot_token,
+            public_url,
+            &card,
+            &key,
+        )
         .map_err(|e| format!("{e:#}"))?;
     Ok(json!({
         "nick": nick,
